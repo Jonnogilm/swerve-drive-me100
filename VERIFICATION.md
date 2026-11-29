@@ -1,5 +1,40 @@
 # Verification
 
+## Timed continuous-servo jogs, 29 November 2026
+
+Added `STEER <0..3|ALL> <LEFT|RIGHT> <milliseconds>` with per-servo neutral
+calibration, a fixed speed offset, and a default 2000 ms maximum. The native
+timed-steering suite covers actual serial parsing, invalid inputs, both pulse
+directions, selection and isolation, zero drive speeds, expiry without encoder
+feedback, no repeat, busy command rejection, STOP, rearming, millis wraparound,
+neutral-write faults, and disabled servo outputs after communication recovery.
+The firmware, locked-configuration and calibration suites also passed. These
+checks verify software timing and mocked transactions, not physical angles.
+
+Reproduce the new suite from the repository root:
+
+```sh
+g++ -std=c++11 -DHOST_TEST -Iverification/mocks verification/timed_steering_tests.cpp -o /tmp/orbo-timed-tests
+/tmp/orbo-timed-tests
+```
+
+OrboTruck compiled for Arduino Uno using the installed Arduino CLI and AVR Boards
+1.8.8: 22,252 / 32,256 bytes flash and 983 / 2,048 bytes static RAM.
+No upload or physical calibration was performed.
+
+## Servo-only sweep, 29 November 2026
+
+Added `TESTSERVO`: all four steering servos sweep 0° → 180° → 90° center
+once, with every drive speed held at zero. Native firmware, locked-configuration
+(compiled with `-DORBOTRUCK_HARDWARE_CONFIRMED=false`), and calibration suites
+passed. New checks cover the trajectory, center pulses, no automatic repeat,
+operation without encoder feedback, blocked starts, STOP during settling and
+running, and communication faults. `git diff --check` passed.
+
+The installed Arduino CLI compiled OrboTruck for `arduino:avr:uno` with Arduino
+AVR Boards 1.8.8: 18,076 / 32,256 bytes flash and 937 / 2,048 bytes static RAM.
+No upload or physical hardware test was performed.
+
 ## Motor 1 sweep, 16 November 2026
 
 Added `TESTM1` coverage for locked starts, initial steering at zero drive speed,

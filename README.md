@@ -102,11 +102,57 @@ After servo calibration, disconnect the servo supply before uploading OrboTruck 
 | `ORBIT` | Estimate one counterclockwise circle around a point initially ahead, facing inward |
 | `TESTFL`, `TESTFR`, `TESTRL`, `TESTRR` | One-wheel straight commissioning test |
 | `TESTM1` | M1 only: steering 0° → 180° → 0°, drive 0% → 50% → 0%, once |
+| `TESTSERVO` | All four steering servos only: 0° → 180° → 90° center, once; drive stays stopped |
+| `STEER 0 LEFT 200` | Continuous-servo experiment: jog servo 0 left for 200 ms, then send neutral; drive stays stopped |
 | `HELP` or unknown command | Print command list |
 
 Commands are case-insensitive. Avoid leading/trailing spaces. Overlong commands are discarded. A running demo cannot be replaced by another motion command; use STOP, CONFIRM, then the next command. After normal completion, the sketch remains ready for another explicit command. It never repeats automatically.
 
 Edit Config.h for distances, radius, speed, acceleration, steering-settle time, pause time, stall limit, and segment timeout. Default demo speed is 150 mm/s, individual test speed is 500 mm/s over 2500 mm, maximum wheel speed 500 mm/s, and acceleration of the fastest wheel is 80 mm/s². The individual tests take about 6.25 seconds to ramp from zero to 500 mm/s, then cruise for about 1.9 seconds before stopping; completion and STOP command an immediate stop rather than a deceleration ramp. Each segment has a 120-second timeout. A very large/slower orbit may need a longer timeout. The program preserves wheel-speed ratios while ramping up and uniformly scales commands exceeding the speed limit. At completion, individual wheels approach zero or receive a final immediate zero-speed command; this is not a precision trajectory planner with coordinated braking.
+
+### Timed steering with continuous-rotation servos
+
+For the continuous MG996Rs, upload OrboTruck and open Serial Monitor at **115200 baud, Newline**. Send `CONFIRM`, wait for `Ready`, then send one command at a time:
+
+```text
+STEER 0 LEFT 200
+STEER 0 RIGHT 200
+STEER ALL LEFT 100
+STOP
+```
+
+The target is logical servo `0` (FL), `1` (FR), `2` (RL), `3` (RR), or `ALL`.
+The last number is run time in milliseconds, from 1 to 2000 by default. Each
+command sends neutral to all four servos, applies a fixed speed pulse to the
+selected servo(s), then sends neutral again when time expires. Drive motors stay
+stopped; encoder feedback is not required. `STOP` sends neutral immediately and
+disarms; send `CONFIRM` again before another jog. A fault attempts to disable all
+servo signals, but disconnect servo power if communication fails or motion persists.
+
+Start with one unloaded servo and a short jog. In Config.h, adjust each
+`CONTINUOUS_NEUTRAL_US` until that servo stops creeping after the jog (1500 µs
+is only a starting point). `CONTINUOUS_JOG_US` sets the speed offset from neutral,
+and `SERVO_SIGN` reverses each servo's LEFT/RIGHT mapping. Defaults send 1600 µs
+for LEFT and 1400 µs for RIGHT. Direction must be checked on the actual linkage.
+Timing is approximate: PWM frames, loop service, communication and mechanical
+coasting affect when movement starts and stops.
+
+To estimate an angle, measure the movement from a short jog at a fixed speed.
+For example, if 200 ms produces 30°, try about 600 ms for 90°. Recheck in both
+directions and under the intended load; startup, voltage changes and backlash
+make the relationship approximate. Physically align the wheels to establish
+your starting direction. Equal reverse times do not guarantee a return to center.
+There is no measured angle or position holding; `STATUS` marks steering angles
+as invalid in timed mode. Once a STEER command starts, positional demonstrations
+(including `TESTSERVO` and `TESTM1`) are blocked until reset. Those demonstrations
+still require positional servos; timed jogs do not convert the driving paths to
+continuous-servo steering control.
+
+### Servo-only sweep test (positional servos)
+
+Upload OrboTruck, open Serial Monitor at **115200 baud, Newline**, send `CONFIRM`, wait for `Ready`, then send `TESTSERVO`. All four steering servos move to 0°, wait the configured steering-settle delay, sweep to 180° over 10 seconds, and return to 90° center over 5 seconds. They hold center afterward; the test runs once. Drive motors remain stopped throughout and encoder feedback is not required. The motor driver must still be connected and acknowledge stop commands. `STOP` interrupts and disarms, holding the current steering position.
+
+The labels 0° / 90° / 180° mean calibrated wheel angles -90° / 0° / +90°; `STATUS` shows those signed wheel angles. All four modules must have calibrated limits covering that range; narrower limits reject the test. Check linkage clearance before use. Adjust `SERVO_SWEEP_MS` in Config.h to change the full sweep time; the return to center takes half that time.
 
 ### Motor 1 sweep test
 

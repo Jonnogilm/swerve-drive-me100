@@ -5,6 +5,8 @@
 #include <Arduino.h>
 #include <ctype.h>
 #include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "Config.h"
 #include "Motion.h"
 #include "YahboomDriver.h"
@@ -22,7 +24,11 @@ uint32_t since=0, segmentStart=0, lastTick=0, lastHeartbeat=0;
 uint8_t sequenceIndex=0, selectedDemo=0, configStep=0;
 bool sequence=false, attached=false;
 const uint8_t M1_SWEEP=11;
+const uint8_t SERVO_SWEEP=12;
 uint8_t sweepWheel=0;
+bool timedSteering=false, jogActive=false;
+uint32_t jogStart=0;
+uint16_t jogDuration=0;
 char input[48]; uint8_t inputLength=0; bool overflow=false;
 
 bool validConfiguration() {
@@ -53,10 +59,18 @@ bool validConfiguration() {
   }
   return true;
 }
+bool neutralSteering() {
+  bool ok=true;
+  for(uint8_t i=0;i<4;i++)
+    if(!servo.pulse(Config::SERVO_CHANNEL[i],Config::CONTINUOUS_NEUTRAL_US[i])) ok=false;
+  return ok;
+}
 void fault(const __FlashStringHelper *reason) {
   state=FAULT; sequence=false;
+  jogActive=false;
   for(uint8_t i=0;i<4;i++) commanded[i]=0;
   driver.stop(); // bounded, best effort; cut motor power if unreachable
+  if(timedSteering) { servo.off(); attached=false; }
   Serial.print(F("FAULT: ")); Serial.println(reason);
 }
 void stallFault(uint8_t i, uint32_t count, int32_t delta, uint32_t now) {
@@ -77,13 +91,68 @@ void stallFault(uint8_t i, uint32_t count, int32_t delta, uint32_t now) {
 void stopNow() {
   bool wasFault=state==FAULT;
   sequence=false;
+  jogActive=false;
+  if(timedSteering && !neutralSteering()) {
+    fault(F("Servo neutral failed; disconnect servo power")); return;
+  }
   for(uint8_t i=0;i<4;i++) commanded[i]=0;
   if(!driver.stop()) { fault(F("STOP not acknowledged: disconnect motor power")); return; }
   state=wasFault?FAULT:LOCKED; // STOP disarms; CONFIRM required again
-  Serial.println(F("Stopped/disarmed. Servos hold position. CONFIRM to re-arm."));
+  if(timedSteering) Serial.println(F("Stopped/disarmed. Servo neutral sent. CONFIRM to re-arm."));
+  else Serial.println(F("Stopped/disarmed. Servos hold position. CONFIRM to re-arm."));
+}
+void startSteeringJog() {
+  char target[4], direction[6], duration[8], extra;
+  if(sscanf(input,"STEER %3s %5s %7s %c",target,direction,duration,&extra)!=3) {
+    Serial.println(F("Use STEER <0..3|ALL> <LEFT|RIGHT> <1..2000 ms>")); return;
+  }
+  bool all=!strcmp(target,"ALL");
+  if((!all && (strlen(target)!=1 || target[0]<'0' || target[0]>'3')) ||
+     (strcmp(direction,"LEFT") && strcmp(direction,"RIGHT"))) {
+    Serial.println(F("Invalid steering target/direction")); return;
+  }
+  for(uint8_t n=0;duration[n];n++) if(duration[n]<'0' || duration[n]>'9') {
+    Serial.println(F("Invalid duration")); return;
+  }
+  unsigned long ms=strtoul(duration,nullptr,10);
+  if(ms<1 || ms>Config::CONTINUOUS_MAX_JOG_MS) {
+    Serial.println(F("Duration outside configured jog limit")); return;
+  }
+  if(state!=READY) { Serial.println(F("Not armed/idle. CONFIRM first.")); return; }
+  // Validate every neutral and both pulse directions before enabling any output.
+  for(uint8_t i=0;i<4;i++) {
+    int neutral=Config::CONTINUOUS_NEUTRAL_US[i];
+    if(Config::CONTINUOUS_JOG_US==0 || Config::CONTINUOUS_JOG_US>500 ||
+       neutral-(int)Config::CONTINUOUS_JOG_US<Config::SERVO_MIN_US[i] ||
+       neutral+(int)Config::CONTINUOUS_JOG_US>Config::SERVO_MAX_US[i]) {
+      Serial.println(F("Invalid continuous servo pulse settings")); return;
+    }
+  }
+  timedSteering=true;
+  if(!driver.stop()) { fault(F("I2C stop before steering")); return; }
+  if(!neutralSteering()) { fault(F("Servo neutral failed; disconnect power")); return; }
+  for(uint8_t i=0;i<4;i++) {
+    commanded[i]=0; wheel[i].speed=0;
+    if(!all && i!=(uint8_t)(target[0]-'0')) continue;
+    int sign=!strcmp(direction,"LEFT")?1:-1;
+    int pulse=Config::CONTINUOUS_NEUTRAL_US[i]+sign*Config::SERVO_SIGN[i]*Config::CONTINUOUS_JOG_US;
+    if(!servo.pulse(Config::SERVO_CHANNEL[i],pulse)) {
+      fault(F("Steering jog failed; disconnect power")); return;
+    }
+  }
+  sequence=false; attached=true; jogActive=true;
+  jogDuration=(uint16_t)ms; jogStart=millis(); state=RUNNING;
+  Serial.println(F("Timed steering jog; angle is not measured."));
 }
 bool buildDemo(uint8_t demo) {
   using namespace Config;
+  if(demo==SERVO_SWEEP) {
+    if(SERVO_SWEEP_MS<1000 || SERVO_SWEEP_MS>SEGMENT_TIMEOUT_MS/2) return false;
+    for(uint8_t i=0;i<4;i++)
+      if(MIN_ANGLE[i]>-90 || MAX_ANGLE[i]<90) return false;
+    for(uint8_t i=0;i<4;i++) { wheel[i]={-90,0}; goal[i]=0; }
+    return true;
+  }
   if(demo==M1_SWEEP) {
     for(uint8_t i=0;i<4;i++) if(CHANNEL[i]==0) sweepWheel=i;
     if(MIN_ANGLE[sweepWheel]>-90 || MAX_ANGLE[sweepWheel]<90 ||
@@ -149,9 +218,13 @@ void startSegment() {
 }
 void startRun(bool all,uint8_t demo) {
   if(state!=READY) { Serial.println(F("Not armed/idle. Set configuration, then CONFIRM.")); return; }
+  if(timedSteering) {
+    Serial.println(F("Timed servo mode: use STEER. Positional demos require positional servos and reset.")); return;
+  }
   sequence=all; sequenceIndex=0; selectedDemo=demo; startSegment();
 }
 void status() {
+  if(timedSteering) Serial.println(F("Timed servo mode: steering angles below are not measured/valid."));
   Serial.print(F("State=")); Serial.print((uint8_t)state);
   Serial.println(F(" (0 locked,1 ready,2 config,3 settle,4 run,5 pause,6 fault)"));
   Serial.print(F("HARDWARE_CONFIRMED=")); Serial.println(Config::HARDWARE_CONFIRMED);
@@ -165,6 +238,7 @@ void status() {
 void command() {
   if(!strcmp(input,"STOP")) { stopNow(); return; }
   if(!strcmp(input,"STATUS")) { status(); return; }
+  if(!strncmp(input,"STEER",5) && (input[5]==' ' || input[5]==0)) { startSteeringJog(); return; }
   if(!strcmp(input,"ENCODERS")) {
     if(state==RUNNING || state==SETTLING) { Serial.println(F("Read raw counts while idle.")); return; }
     for(uint8_t i=0;i<4;i++) {
@@ -184,11 +258,13 @@ void command() {
   }
   if(!strcmp(input,"START")) { startRun(true,0); return; }
   if(!strcmp(input,"TESTM1")) { startRun(false,M1_SWEEP); return; }
+  if(!strcmp(input,"TESTSERVO")) { startRun(false,SERVO_SWEEP); return; }
+  if(!strcmp(input,"HELP")) Serial.println(F("STEER <0..3|ALL> <LEFT|RIGHT> <1..2000 ms>"));
   const char *names[]={"FORWARD","BACKWARD","LEFT","RIGHT","DIAGONAL","SPIN","ORBIT"};
   for(uint8_t i=0;i<7;i++) if(!strcmp(input,names[i])) { startRun(false,i); return; }
   const char *tests[]={"TESTFL","TESTFR","TESTRL","TESTRR"};
   for(uint8_t i=0;i<4;i++) if(!strcmp(input,tests[i])) { startRun(false,i+7); return; }
-  Serial.println(F("CONFIRM START STOP STATUS ENCODERS FORWARD BACKWARD LEFT RIGHT DIAGONAL SPIN ORBIT TESTFL TESTFR TESTRL TESTRR TESTM1"));
+  Serial.println(F("CONFIRM START STOP STATUS ENCODERS FORWARD BACKWARD LEFT RIGHT DIAGONAL SPIN ORBIT TESTFL TESTFR TESTRL TESTRR TESTM1 TESTSERVO"));
 }
 void pollSerial() {
   // Bounded work per loop; a continuous serial stream cannot starve motor service.
@@ -232,9 +308,30 @@ void sweepTick(uint32_t now) {
   }
   if(!driver.speeds(commanded)) fault(F("Motor command failed; disconnect power"));
 }
+void servoSweepTick(uint32_t now) {
+  using namespace Config;
+  uint32_t elapsed=now-segmentStart;
+  uint32_t duration=SERVO_SWEEP_MS+SERVO_SWEEP_MS/2;
+  float angle=elapsed>=duration ? 0 :
+    (elapsed<=SERVO_SWEEP_MS ? -90+180.0f*elapsed/SERVO_SWEEP_MS :
+     90-180.0f*(elapsed-SERVO_SWEEP_MS)/SERVO_SWEEP_MS);
+  for(uint8_t i=0;i<4;i++) {
+    wheel[i].angle=angle;
+    int pulse=lroundf(SERVO_CENTER_US[i]+SERVO_SIGN[i]*US_PER_DEGREE[i]*angle);
+    pulse=constrain(pulse,SERVO_MIN_US[i],SERVO_MAX_US[i]);
+    if(!servo.pulse(SERVO_CHANNEL[i],pulse)) {
+      fault(F("Steering write failed; disconnect power")); return;
+    }
+  }
+  if(elapsed>=duration) {
+    if(!driver.stop()) { fault(F("End-of-sweep stop failed")); return; }
+    state=PAUSING; since=millis();
+  }
+}
 void controlTick(uint32_t now) {
   using namespace Config;
   if(now-segmentStart>SEGMENT_TIMEOUT_MS) { fault(F("Segment timeout")); return; }
+  if(!sequence && selectedDemo==SERVO_SWEEP) { servoSweepTick(now); return; }
   if(!sequence && selectedDemo==M1_SWEEP) { sweepTick(now); return; }
   bool done=true;
   float peak=0;
@@ -280,6 +377,12 @@ void setup() {
 }
 void loop() {
   pollSerial(); uint32_t now=millis();
+  if(jogActive && now-jogStart>=jogDuration) {
+    jogActive=false;
+    if(!neutralSteering()) { fault(F("Servo neutral failed; disconnect power")); return; }
+    state=READY;
+    Serial.println(F("Jog complete. Servo neutral sent; angle unknown."));
+  }
   if(state==CONFIGURING && now-since>=100) {
     if(!driver.configureStep(configStep++)) { fault(F("Driver configuration write failed")); return; }
     since=now;
@@ -287,13 +390,14 @@ void loop() {
   }
   if(state==SETTLING && now-since>=Config::SETTLE_MS) {
     for(uint8_t i=0;i<4;i++) {
-      if(!driver.encoder(Config::CHANNEL[i],lastCount[i])) { fault(F("Encoder baseline failed")); return; }
+      if((sequence || selectedDemo!=SERVO_SWEEP) &&
+         !driver.encoder(Config::CHANNEL[i],lastCount[i])) { fault(F("Encoder baseline failed")); return; }
       travelled[i]=0; lastMotion[i]=millis();
     }
     segmentStart=lastTick=millis(); state=RUNNING;
     return; // next pass samples a fresh time after the I2C baseline reads
   }
-  if(state==RUNNING && now-lastTick>=Config::TICK_MS) {
+  if(state==RUNNING && !jogActive && now-lastTick>=Config::TICK_MS) {
     if(now-lastTick>250) { fault(F("Control loop late")); return; }
     lastTick=now; controlTick(now);
   }
@@ -302,8 +406,9 @@ void loop() {
     else { sequence=false; state=READY; Serial.println(F("Complete. Motors stopped.")); }
   }
   // Reissue stop while idle/faulted; never auto-resume following driver recovery.
-  if(state!=RUNNING && now-lastHeartbeat>=250) {
+  if((state!=RUNNING || jogActive || (!sequence && selectedDemo==SERVO_SWEEP)) && now-lastHeartbeat>=250) {
     lastHeartbeat=now;
     if(!driver.stop() && state!=FAULT) fault(F("Idle stop failed"));
+    if(state==FAULT && timedSteering) servo.off(); // retry after communication recovery
   }
 }

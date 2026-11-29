@@ -40,6 +40,11 @@ const float MAX_WHEEL_SPEED_MM_S = 500;
 const float TEST_SPEED_MM_S = 500; // individual drive tests; capped by maximum above
 const float TEST_DISTANCE_MM = 2500; // full ramp to 500 mm/s, then a short cruise
 const uint32_t M1_SWEEP_HALF_MS = 10000UL; // TESTM1: 10 s out, 10 s back; peak 50% of max speed
+const uint32_t SERVO_SWEEP_MS = 10000UL; // TESTSERVO: 10 s from 0 to 180, 5 s back to center
+// Continuous-servo bench jogs only. Tune neutral until each servo stops creeping.
+const uint16_t CONTINUOUS_NEUTRAL_US[4] = {1500,1500,1500,1500};
+const uint16_t CONTINUOUS_JOG_US = 100; // offset from neutral; sign follows SERVO_SIGN
+const uint16_t CONTINUOUS_MAX_JOG_MS = 2000;
 const float ACCEL_MM_S2 = 80;
 const float STRAIGHT_MM = 200;
 const float SIDEWAYS_MM = 150;

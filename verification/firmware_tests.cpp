@@ -8,7 +8,7 @@ MockSerial Serial;
 MockWire Wire;
 #include "../OrboTruck/Firmware.cpp"
 extern "C" {
-volatile uint8_t testResults[64];
+volatile uint8_t testResults[80];
 volatile uint8_t testCount=0;
 volatile uint8_t testDone=0;
 }
@@ -157,6 +157,56 @@ int main() {
   Wire.servoFail=true; simulationTick();
   check(state==FAULT && Wire.motor[0]==0);
   Wire.servoFail=false;
+  clearState(); send("TESTSERVO"); check(state==LOCKED && !attached);
+  arm(); send("TESTSERVO");
+  check(state==SETTLING && near(wheel[0].angle,-90));
+  // No encoder feedback is required for a stationary steering test.
+  Wire.shortRead=true;
+  bool servoOnly=true, trajectory=true, reachedEnd=false;
+  for(uint16_t n=0;n<400 && state!=READY && state!=FAULT;n++) {
+    simulationTick(false);
+    for(uint8_t i=0;i<4;i++) {
+      if(Wire.motor[i]!=0 || commanded[i]!=0 || wheel[i].speed!=0) servoOnly=false;
+      if(!near(wheel[i].angle,wheel[0].angle)) trajectory=false;
+    }
+    if(state==RUNNING) {
+      float elapsed=fakeTime-segmentStart;
+      float expected=elapsed<=Config::SERVO_SWEEP_MS ?
+        -90+180*elapsed/Config::SERVO_SWEEP_MS :
+        90-180*(elapsed-Config::SERVO_SWEEP_MS)/Config::SERVO_SWEEP_MS;
+      if(!near(wheel[0].angle,expected)) trajectory=false;
+      if(near(wheel[0].angle,90)) reachedEnd=true;
+    }
+  }
+  check(servoOnly && trajectory && reachedEnd);
+  bool centered=true;
+  for(uint8_t i=0;i<4;i++) {
+    if(!near(wheel[i].angle,0) || Wire.servoRegisters[0x08+4*Config::SERVO_CHANNEL[i]]!=0x33 ||
+       Wire.servoRegisters[0x09+4*Config::SERVO_CHANNEL[i]]!=1) centered=false;
+  }
+  check(state==READY && centered);
+  for(uint8_t n=0;n<40;n++) simulationTick(false);
+  check(state==READY && near(wheel[0].angle,0)); // no automatic repeat
+  Wire.shortRead=false;
+  send("TESTSERVO"); send("STOP");
+  check(state==LOCKED && Wire.motor[0]==0);
+  arm(); send("TESTSERVO");
+  for(uint8_t n=0;n<40;n++) simulationTick(false);
+  send("FORWARD"); check(state==RUNNING && selectedDemo==SERVO_SWEEP);
+  send("STOP"); float heldAngle=wheel[0].angle;
+  for(uint8_t n=0;n<40;n++) simulationTick(false);
+  check(state==LOCKED && near(wheel[0].angle,heldAngle) && Wire.motor[0]==0);
+  arm(); send("TESTSERVO");
+  for(uint8_t n=0;n<40;n++) simulationTick(false);
+  Wire.servoFail=true; simulationTick(false);
+  check(state==FAULT && Wire.motor[0]==0);
+  Wire.servoFail=false;
+  clearState(); arm(); send("TESTSERVO");
+  for(uint8_t n=0;n<40;n++) simulationTick(false);
+  Wire.fail=true;
+  for(uint8_t n=0;n<6;n++) simulationTick(false);
+  check(state==FAULT);
+  Wire.fail=false;
   testDone=1;
 #ifdef HOST_TEST
   for(uint8_t i=0;i<testCount;i++) if(testResults[i]!=1) return i+1;
