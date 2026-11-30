@@ -12,6 +12,11 @@ typedef char __FlashStringHelper;
 extern uint32_t fakeTime;
 inline uint32_t millis() { return fakeTime; }
 inline void delay(unsigned long ms) { fakeTime+=ms; }
+const uint8_t LOW=0, HIGH=1, INPUT_PULLUP=2;
+static uint8_t mockPinModes[20]={0};
+static bool mockPinPressed[20]={false};
+inline void pinMode(uint8_t pin,uint8_t mode) { mockPinModes[pin]=mode; }
+inline int digitalRead(uint8_t pin) { return mockPinPressed[pin]?LOW:HIGH; }
 struct MockSerial {
   const char *incoming=nullptr;
 #ifdef HOST_TEST

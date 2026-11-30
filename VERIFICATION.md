@@ -1,26 +1,117 @@
 # Verification
 
-## Timed continuous-servo jogs, 29 November 2026
+## Measured geometry and maximum translation speed, 30 November 2026
 
-Added `STEER <0..3|ALL> <LEFT|RIGHT> <milliseconds>` with per-servo neutral
-calibration, a fixed speed offset, and a default 2000 ms maximum. The native
-timed-steering suite covers actual serial parsing, invalid inputs, both pulse
-directions, selection and isolation, zero drive speeds, expiry without encoder
-feedback, no repeat, busy command rejection, STOP, rearming, millis wraparound,
-neutral-write faults, and disabled servo outputs after communication recovery.
-The firmware, locked-configuration and calibration suites also passed. These
-checks verify software timing and mocked transactions, not physical angles.
+Set wheelbase to the supplied 270 mm and track to 190 mm; orbit and center-spin
+now use wheel coordinates x=±135 mm, y=±95 mm. Straight and sideways movements
+target MAX_WHEEL_SPEED_MM_S (500 mm/s), with a separate 300 mm/s² acceleration
+so even the 600 mm crabwalk reaches its target speed. Orbit, diagonal, spin,
+and individual tests retain their previous speed/acceleration settings. Native
+firmware and locked suites passed. Orbit/spin vector checks cover all four wheels
+with the measured geometry; button movement tests verify every wheel reaches
+500 mm/s in forward and crabwalk before the shared stop. No physical test or
+upload performed; measured steering calibration remains necessary.
 
-Reproduce the new suite from the repository root:
+## Rear polarity correction, 30 November 2026
 
-```sh
-g++ -std=c++11 -DHOST_TEST -Iverification/mocks verification/timed_steering_tests.cpp -o /tmp/orbo-timed-tests
-/tmp/orbo-timed-tests
-```
+Following the observed forward front wheels and backward rear wheels, flipped
+RL/M3 and RR/M4 from their previous settings. Motor and encoder signs are now
+{1,-1,-1,1} in FL/FR/RL/RR order. Front settings and steering are unchanged.
+Native firmware and locked suites passed, including explicit signed driver bytes
+for all four nonzero channels, individual direction checks, four button paths,
+and orbit/spin geometry. No upload or physical test performed.
 
-OrboTruck compiled for Arduino Uno using the installed Arduino CLI and AVR Boards
-1.8.8: 22,252 / 32,256 bytes flash and 983 / 2,048 bytes static RAM.
-No upload or physical calibration was performed.
+## Right-side polarity correction, 30 November 2026
+
+Reversed FR/M2 and RR/M4 globally with MOTOR_SIGN={1,-1,1,-1} following the
+reported opposing wheel directions in straight and crab movement. Set encoder
+signs to the same pattern, assuming raw encoder direction follows signed driver
+commands. Native firmware and locked suites passed, including exact signed
+driver bytes, four isolated forward checks, all four button movements, orbit/spin
+vectors, shared stopping, and stall detection. Physical encoder polarity still
+needs confirmation; no upload or hardware test performed.
+
+## Longer travel and direction checks, 30 November 2026
+
+Increased straight travel from 600 to 1,200 mm and sideways travel from 150 to
+600 mm. Added CHECKFL/CHECKFR/CHECKRL/CHECKRR: straight steering and only the
+named motor forward at 50 mm/s for 100 mm. Native firmware and locked suites
+passed, including all four isolated checks completing, zero other motor outputs,
+straight steering, and the 50 mm/s peak. Existing orbit/spin vector and four-button
+completion checks passed with the new distances. Physical motor and steering
+signs remain unverified; opposite left/right signed drive speeds are expected
+for center spin with the configured steering range. No upload or hardware test.
+
+## Shared wheel stop, 30 November 2026
+
+Normal movement now keeps all driven wheels at their planned speed ratios until
+every distance target is reached, then stops all channels together. Previously
+each wheel ramped toward zero independently after its own target, which could
+resist the remaining wheels during orbit or center rotation. Stall checking
+continues for every driven wheel even after its target is reached. Native
+firmware, locked-configuration, and calibration suites passed. Regression checks
+force FL to report its orbit target early, verify coordinated commands and the
+shared stop, and freeze that FL encoder to verify the stall fault stops all motors.
+An early wheel can exceed its distance target while waiting for the others;
+this is a shared completion rule, not wheel-position feedback synchronization.
+No upload or physical test performed; installation polarity remains unverified.
+
+## Orbit direction investigation, 30 November 2026
+
+Added regression checks for all four orbit and center-spin wheel vectors from
+three starting steering poses. Checks reconstruct wheel velocity from steering
+angle and signed drive speed, compare against tangents to the intended rotation
+center, and verify mapped driver commands including integer rounding. Native
+firmware and locked-configuration suites passed. STATUS now includes each
+wheel's motor connector, servo output, and target speed for bench diagnosis.
+No motion signs were changed: the reported physical FL/RR conflict cannot be
+attributed to motor polarity or steering polarity without observing the wheels.
+These tests do not establish physical steering angles or drive directions.
+
+## Four button movements, 30 November 2026
+
+Successive accepted button presses now run FORWARD, LEFT (crabwalk), ORBIT,
+and SPIN (counterclockwise about the truck center), then repeat. The motor
+mapping remains FL=M1, FR=M2, RL=M3, RR=M4. Native firmware and locked-configuration
+suites passed. Button coverage completes all four paths and a fifth forward
+path, verifies stopped drive outputs after completion, checks busy presses do
+not advance the cycle, and covers held presses, debounce, STOP followed by the
+next movement, and locked/faulted presses. No upload or physical test performed.
+
+## Button servo-only sweep, 30 November 2026
+
+Each accepted D2 button press now runs TESTSERVO instead of alternating FORWARD
+and ORBIT. All four steering servos sweep 0° → 180° → 90° center once while
+drive motors remain stopped. Native firmware, locked-configuration, and
+calibration suites passed. Button checks cover repeated sweeps, all four drive
+outputs remaining zero throughout, synchronized servo angles, reaching 180°,
+returning to center, operation without encoder feedback, debounce, held-button
+startup, no repeat while held, ignored busy/locked/faulted presses, and STOP.
+No upload or physical hardware test was performed.
+
+## Automatic configuration, 29 November 2026
+
+Removed the runtime CONFIRM requirement. Valid hardware configures automatically
+at boot and waits for an explicit button press or movement command. STOP cancels
+the current movement and permits a fresh command without confirmation. Faults
+remain latched until reset; invalid/unconfirmed hardware settings remain locked.
+CONFIRM remains accepted as an optional legacy command. Native firmware, locked
+configuration, and calibration suites passed, including automatic readiness,
+held-button startup, STOP followed by a new button movement, and latched faults.
+No new AVR build, upload, or physical test was performed.
+
+## OrboTruck NEW integration, 29 November 2026
+
+Merged the archive's debounced D2 button control into the current firmware,
+preserving TESTSERVO and the existing local hardware configuration. Button
+presses alternate FORWARD and ORBIT after serial CONFIRM. Native g++ firmware,
+locked-configuration, and calibration suites passed. New checks cover button
+pull-up setup, a button held during boot, contact bounce, both completed paths,
+no repeat while held, ignored busy/locked/faulted presses, and no queued start
+after rearming. Existing servo sweep tests also pass. `git diff --check` passed.
+
+No new Arduino/AVR build, upload, or physical hardware test was performed for
+this integration; the build sizes below describe previous versions.
 
 ## Servo-only sweep, 29 November 2026
 
@@ -68,7 +159,7 @@ From the repository root, reproduce the native checks (each command must exit 0)
 ```sh
 g++ -std=c++11 -DHOST_TEST -Iverification/mocks verification/firmware_tests.cpp -o /tmp/orbo-firmware-tests
 /tmp/orbo-firmware-tests
-g++ -std=c++11 -DHOST_TEST -Iverification/mocks verification/locked_tests.cpp -o /tmp/orbo-locked-tests
+g++ -std=c++11 -DHOST_TEST -DORBOTRUCK_HARDWARE_CONFIRMED=false -Iverification/mocks verification/locked_tests.cpp -o /tmp/orbo-locked-tests
 /tmp/orbo-locked-tests
 g++ -std=c++11 -Iverification/mocks verification/calibration_tests.cpp -o /tmp/orbo-calibration-tests
 /tmp/orbo-calibration-tests

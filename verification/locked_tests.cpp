@@ -18,8 +18,9 @@ int main() {
   testResults[testCount++]=state==LOCKED && Wire.motor[0]==0?1:2;
   strcpy(input,"TESTSERVO"); command();
   testResults[testCount++]=state==LOCKED && !attached && Wire.motor[0]==0?1:2;
-  strcpy(input,"STEER 0 LEFT 200"); command();
-  testResults[testCount++]=state==LOCKED && !jogActive && !timedSteering?1:2;
+  mockPinPressed[Config::MODE_BUTTON_PIN]=true; loop();
+  fakeTime+=BUTTON_DEBOUNCE_MS; loop();
+  testResults[testCount++]=state==LOCKED && !attached && Wire.motor[0]==0?1:2;
   testDone=1;
 #ifdef HOST_TEST
   for(uint8_t i=0;i<testCount;i++) if(testResults[i]!=1) return i+1;

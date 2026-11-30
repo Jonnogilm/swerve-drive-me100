@@ -1,12 +1,10 @@
 /* OrboTruck - Arduino Uno R3, Wire only; Inland KS0065 steering.
-   Read ../README.md BEFORE connecting power. Configuration ships locked.
+   Read ../README.md BEFORE connecting power. Hardware configuration must be valid.
    Serial: 115200 baud, newline. STOP is a software stop, not a power disconnect.
 */
 #include <Arduino.h>
 #include <ctype.h>
 #include <string.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include "Config.h"
 #include "Motion.h"
 #include "YahboomDriver.h"
@@ -23,12 +21,16 @@ uint32_t lastCount[4], lastMotion[4];
 uint32_t since=0, segmentStart=0, lastTick=0, lastHeartbeat=0;
 uint8_t sequenceIndex=0, selectedDemo=0, configStep=0;
 bool sequence=false, attached=false;
+// Successive ready-state presses: forward, crab left, orbit, center rotation.
+const uint8_t BUTTON_DEMOS[4]={FORWARD,LEFT,ORBIT,SPIN};
+uint8_t buttonIndex=0;
+bool buttonRawPressed=false, buttonStablePressed=false;
+uint32_t buttonChangedAt=0;
+const uint16_t BUTTON_DEBOUNCE_MS=35;
 const uint8_t M1_SWEEP=11;
 const uint8_t SERVO_SWEEP=12;
+const uint8_t DIRECTION_CHECK=13; // 13..16: one wheel forward, 50 mm/s, 100 mm
 uint8_t sweepWheel=0;
-bool timedSteering=false, jogActive=false;
-uint32_t jogStart=0;
-uint16_t jogDuration=0;
 char input[48]; uint8_t inputLength=0; bool overflow=false;
 
 bool validConfiguration() {
@@ -36,7 +38,7 @@ bool validConfiguration() {
   if(!HARDWARE_CONFIRMED || WHEEL_DIAMETER_MM<=0 || WHEELBASE_MM<=0 || TRACK_MM<=0 ||
      COUNTS_PER_WHEEL_REV<=0 || MAX_WHEEL_SPEED_MM_S<=0 || MAX_WHEEL_SPEED_MM_S>1000 ||
      DEMO_SPEED_MM_S<=0 || TEST_SPEED_MM_S<=0 || TEST_DISTANCE_MM<=0 || ACCEL_MM_S2<=0 || ORBIT_RADIUS_MM<=0 || SPIN_RAD_S<=0 ||
-     STRAIGHT_MM<=0 || SIDEWAYS_MM<=0 || DIAGONAL_MM<=0 || GEAR_RATIO==0 || ENCODER_LINES==0 ||
+     STRAIGHT_MM<=0 || SIDEWAYS_MM<=0 || DIAGONAL_MM<=0 || TRANSLATION_ACCEL_MM_S2<=0 || GEAR_RATIO==0 || ENCODER_LINES==0 ||
      MOTOR_DEADZONE>3600 || POSITION_TOLERANCE_MM<=0) return false;
   if(SERVO_ADDRESS<0x40 || SERVO_ADDRESS>0x77 || SERVO_ADDRESS==DRIVER_ADDRESS ||
      SERVO_FREQUENCY_HZ<40 || SERVO_FREQUENCY_HZ>100) return false;
@@ -59,18 +61,10 @@ bool validConfiguration() {
   }
   return true;
 }
-bool neutralSteering() {
-  bool ok=true;
-  for(uint8_t i=0;i<4;i++)
-    if(!servo.pulse(Config::SERVO_CHANNEL[i],Config::CONTINUOUS_NEUTRAL_US[i])) ok=false;
-  return ok;
-}
 void fault(const __FlashStringHelper *reason) {
   state=FAULT; sequence=false;
-  jogActive=false;
   for(uint8_t i=0;i<4;i++) commanded[i]=0;
   driver.stop(); // bounded, best effort; cut motor power if unreachable
-  if(timedSteering) { servo.off(); attached=false; }
   Serial.print(F("FAULT: ")); Serial.println(reason);
 }
 void stallFault(uint8_t i, uint32_t count, int32_t delta, uint32_t now) {
@@ -91,58 +85,11 @@ void stallFault(uint8_t i, uint32_t count, int32_t delta, uint32_t now) {
 void stopNow() {
   bool wasFault=state==FAULT;
   sequence=false;
-  jogActive=false;
-  if(timedSteering && !neutralSteering()) {
-    fault(F("Servo neutral failed; disconnect servo power")); return;
-  }
   for(uint8_t i=0;i<4;i++) commanded[i]=0;
   if(!driver.stop()) { fault(F("STOP not acknowledged: disconnect motor power")); return; }
-  state=wasFault?FAULT:LOCKED; // STOP disarms; CONFIRM required again
-  if(timedSteering) Serial.println(F("Stopped/disarmed. Servo neutral sent. CONFIRM to re-arm."));
-  else Serial.println(F("Stopped/disarmed. Servos hold position. CONFIRM to re-arm."));
-}
-void startSteeringJog() {
-  char target[4], direction[6], duration[8], extra;
-  if(sscanf(input,"STEER %3s %5s %7s %c",target,direction,duration,&extra)!=3) {
-    Serial.println(F("Use STEER <0..3|ALL> <LEFT|RIGHT> <1..2000 ms>")); return;
-  }
-  bool all=!strcmp(target,"ALL");
-  if((!all && (strlen(target)!=1 || target[0]<'0' || target[0]>'3')) ||
-     (strcmp(direction,"LEFT") && strcmp(direction,"RIGHT"))) {
-    Serial.println(F("Invalid steering target/direction")); return;
-  }
-  for(uint8_t n=0;duration[n];n++) if(duration[n]<'0' || duration[n]>'9') {
-    Serial.println(F("Invalid duration")); return;
-  }
-  unsigned long ms=strtoul(duration,nullptr,10);
-  if(ms<1 || ms>Config::CONTINUOUS_MAX_JOG_MS) {
-    Serial.println(F("Duration outside configured jog limit")); return;
-  }
-  if(state!=READY) { Serial.println(F("Not armed/idle. CONFIRM first.")); return; }
-  // Validate every neutral and both pulse directions before enabling any output.
-  for(uint8_t i=0;i<4;i++) {
-    int neutral=Config::CONTINUOUS_NEUTRAL_US[i];
-    if(Config::CONTINUOUS_JOG_US==0 || Config::CONTINUOUS_JOG_US>500 ||
-       neutral-(int)Config::CONTINUOUS_JOG_US<Config::SERVO_MIN_US[i] ||
-       neutral+(int)Config::CONTINUOUS_JOG_US>Config::SERVO_MAX_US[i]) {
-      Serial.println(F("Invalid continuous servo pulse settings")); return;
-    }
-  }
-  timedSteering=true;
-  if(!driver.stop()) { fault(F("I2C stop before steering")); return; }
-  if(!neutralSteering()) { fault(F("Servo neutral failed; disconnect power")); return; }
-  for(uint8_t i=0;i<4;i++) {
-    commanded[i]=0; wheel[i].speed=0;
-    if(!all && i!=(uint8_t)(target[0]-'0')) continue;
-    int sign=!strcmp(direction,"LEFT")?1:-1;
-    int pulse=Config::CONTINUOUS_NEUTRAL_US[i]+sign*Config::SERVO_SIGN[i]*Config::CONTINUOUS_JOG_US;
-    if(!servo.pulse(Config::SERVO_CHANNEL[i],pulse)) {
-      fault(F("Steering jog failed; disconnect power")); return;
-    }
-  }
-  sequence=false; attached=true; jogActive=true;
-  jogDuration=(uint16_t)ms; jogStart=millis(); state=RUNNING;
-  Serial.println(F("Timed steering jog; angle is not measured."));
+  if(wasFault) state=FAULT;
+  else if(state!=LOCKED && state!=CONFIGURING) state=READY;
+  Serial.println(F("Stopped. Servos hold position. Awaiting a new movement."));
 }
 bool buildDemo(uint8_t demo) {
   using namespace Config;
@@ -163,20 +110,22 @@ bool buildDemo(uint8_t demo) {
     return true;
   }
   if(demo>=7) {
-    uint8_t selected=demo-7;
+    bool directionCheck=demo>=DIRECTION_CHECK;
+    uint8_t selected=demo-(directionCheck?DIRECTION_CHECK:7);
     if(selected>=4) return false;
     for(uint8_t i=0;i<4;i++) {
-      wheel[i]={0,i==selected?fminf(TEST_SPEED_MM_S,MAX_WHEEL_SPEED_MM_S):0};
-      goal[i]=i==selected?TEST_DISTANCE_MM:0;
+      float speed=directionCheck?50:TEST_SPEED_MM_S;
+      wheel[i]={0,i==selected?fminf(speed,MAX_WHEEL_SPEED_MM_S):0};
+      goal[i]=i==selected?(directionCheck?100:TEST_DISTANCE_MM):0;
     }
     return true;
   }
   float vx=0,vy=0,omega=0,duration=0;
   switch(demo) {
-    case FORWARD: vx=DEMO_SPEED_MM_S; duration=STRAIGHT_MM/DEMO_SPEED_MM_S; break;
-    case BACKWARD: vx=-DEMO_SPEED_MM_S; duration=STRAIGHT_MM/DEMO_SPEED_MM_S; break;
-    case LEFT: vy=DEMO_SPEED_MM_S; duration=SIDEWAYS_MM/DEMO_SPEED_MM_S; break;
-    case RIGHT: vy=-DEMO_SPEED_MM_S; duration=SIDEWAYS_MM/DEMO_SPEED_MM_S; break;
+    case FORWARD: vx=MAX_WHEEL_SPEED_MM_S; duration=STRAIGHT_MM/MAX_WHEEL_SPEED_MM_S; break;
+    case BACKWARD: vx=-MAX_WHEEL_SPEED_MM_S; duration=STRAIGHT_MM/MAX_WHEEL_SPEED_MM_S; break;
+    case LEFT: vy=MAX_WHEEL_SPEED_MM_S; duration=SIDEWAYS_MM/MAX_WHEEL_SPEED_MM_S; break;
+    case RIGHT: vy=-MAX_WHEEL_SPEED_MM_S; duration=SIDEWAYS_MM/MAX_WHEEL_SPEED_MM_S; break;
     case DIAGONAL: vx=vy=DEMO_SPEED_MM_S*0.70710678f; duration=DIAGONAL_MM/DEMO_SPEED_MM_S; break;
     case SPIN: omega=SPIN_RAD_S; duration=2*Motion::PI_F/omega; break;
     default:
@@ -217,28 +166,35 @@ void startSegment() {
   Serial.print(F("Segment ")); Serial.println(demo);
 }
 void startRun(bool all,uint8_t demo) {
-  if(state!=READY) { Serial.println(F("Not armed/idle. Set configuration, then CONFIRM.")); return; }
-  if(timedSteering) {
-    Serial.println(F("Timed servo mode: use STEER. Positional demos require positional servos and reset.")); return;
-  }
+  if(state!=READY) { Serial.println(F("Not ready. Check configuration/status; faults require reset.")); return; }
   sequence=all; sequenceIndex=0; selectedDemo=demo; startSegment();
 }
 void status() {
-  if(timedSteering) Serial.println(F("Timed servo mode: steering angles below are not measured/valid."));
   Serial.print(F("State=")); Serial.print((uint8_t)state);
   Serial.println(F(" (0 locked,1 ready,2 config,3 settle,4 run,5 pause,6 fault)"));
   Serial.print(F("HARDWARE_CONFIRMED=")); Serial.println(Config::HARDWARE_CONFIRMED);
+  Serial.println(F("Wheels: 0 FL, 1 FR, 2 RL, 3 RR; angles +left, speeds +forward along wheel."));
   for(uint8_t i=0;i<4;i++) {
     Serial.print(i); Serial.print(F(": angle=")); Serial.print(wheel[i].angle,1);
+    Serial.print(F(" driver=M")); Serial.print(Config::CHANNEL[i]+1);
+    Serial.print(F(" servo=")); Serial.print(Config::SERVO_CHANNEL[i]);
+    Serial.print(F(" target speed=")); Serial.print(wheel[i].speed,1);
     Serial.print(F(" speed=")); Serial.print(commanded[i],1);
     Serial.print(F(" progress/goal mm=")); Serial.print(travelled[i],1);
     Serial.print('/'); Serial.println(goal[i],1);
   }
 }
+void beginConfiguration() {
+  if(state!=LOCKED) return; // never clear faults or interrupt motion
+  if(!validConfiguration()) { Serial.println(F("Configuration locked/invalid. Read Config.h and guide.")); return; }
+  if(!driver.stop()) { fault(F("Driver unavailable")); return; }
+  if(!servo.begin(Config::SERVO_FREQUENCY_HZ)) { fault(F("Servo board unavailable/configuration failed")); return; }
+  attached=false;
+  state=CONFIGURING; configStep=0; since=millis();
+}
 void command() {
   if(!strcmp(input,"STOP")) { stopNow(); return; }
   if(!strcmp(input,"STATUS")) { status(); return; }
-  if(!strncmp(input,"STEER",5) && (input[5]==' ' || input[5]==0)) { startSteeringJog(); return; }
   if(!strcmp(input,"ENCODERS")) {
     if(state==RUNNING || state==SETTLING) { Serial.println(F("Read raw counts while idle.")); return; }
     for(uint8_t i=0;i<4;i++) {
@@ -248,23 +204,17 @@ void command() {
     }
     return;
   }
-  if(!strcmp(input,"CONFIRM")) {
-    if(state!=LOCKED) { Serial.println(F("CONFIRM only while locked; faults require reset.")); return; }
-    if(!validConfiguration()) { Serial.println(F("Configuration locked/invalid. Read Config.h and guide.")); return; }
-    if(!driver.stop()) { fault(F("Driver unavailable")); return; }
-    if(!servo.begin(Config::SERVO_FREQUENCY_HZ)) { fault(F("Servo board unavailable/configuration failed")); return; }
-    attached=false;
-    state=CONFIGURING; configStep=0; since=millis(); return;
-  }
+  if(!strcmp(input,"CONFIRM")) { beginConfiguration(); return; } // optional legacy command
   if(!strcmp(input,"START")) { startRun(true,0); return; }
   if(!strcmp(input,"TESTM1")) { startRun(false,M1_SWEEP); return; }
   if(!strcmp(input,"TESTSERVO")) { startRun(false,SERVO_SWEEP); return; }
-  if(!strcmp(input,"HELP")) Serial.println(F("STEER <0..3|ALL> <LEFT|RIGHT> <1..2000 ms>"));
   const char *names[]={"FORWARD","BACKWARD","LEFT","RIGHT","DIAGONAL","SPIN","ORBIT"};
   for(uint8_t i=0;i<7;i++) if(!strcmp(input,names[i])) { startRun(false,i); return; }
   const char *tests[]={"TESTFL","TESTFR","TESTRL","TESTRR"};
   for(uint8_t i=0;i<4;i++) if(!strcmp(input,tests[i])) { startRun(false,i+7); return; }
-  Serial.println(F("CONFIRM START STOP STATUS ENCODERS FORWARD BACKWARD LEFT RIGHT DIAGONAL SPIN ORBIT TESTFL TESTFR TESTRL TESTRR TESTM1 TESTSERVO"));
+  const char *checks[]={"CHECKFL","CHECKFR","CHECKRL","CHECKRR"};
+  for(uint8_t i=0;i<4;i++) if(!strcmp(input,checks[i])) { startRun(false,DIRECTION_CHECK+i); return; }
+  Serial.println(F("CONFIRM START STOP STATUS ENCODERS FORWARD BACKWARD LEFT RIGHT DIAGONAL SPIN ORBIT TESTFL TESTFR TESTRL TESTRR TESTM1 TESTSERVO CHECKFL CHECKFR CHECKRL CHECKRR"));
 }
 void pollSerial() {
   // Bounded work per loop; a continuous serial stream cannot starve motor service.
@@ -279,6 +229,20 @@ void pollSerial() {
       else overflow=true;
     }
   }
+}
+void pollModeButton(uint32_t now) {
+  bool rawPressed=digitalRead(Config::MODE_BUTTON_PIN)==LOW;
+  if(rawPressed!=buttonRawPressed) {
+    buttonRawPressed=rawPressed;
+    buttonChangedAt=now;
+  }
+  if(rawPressed==buttonStablePressed || now-buttonChangedAt<BUTTON_DEBOUNCE_MS) return;
+  buttonStablePressed=rawPressed;
+  if(!buttonStablePressed || state!=READY) return;
+  uint8_t demo=BUTTON_DEMOS[buttonIndex];
+  Serial.print(F("Button movement ")); Serial.println(buttonIndex+1);
+  buttonIndex=(buttonIndex+1)%4;
+  startRun(false,demo);
 }
 void sweepTick(uint32_t now) {
   using namespace Config;
@@ -348,45 +312,51 @@ void controlTick(uint32_t now) {
     }
     travelled[i]+=along;
     float remaining=goal[i]-travelled[i];
-    float target=0;
-    if(remaining>POSITION_TOLERANCE_MM && goal[i]>POSITION_TOLERANCE_MM) {
-      done=false;
-      // Acceleration scales with each wheel's final speed to preserve ratios.
-      target=wheel[i].speed;
+    if(remaining>POSITION_TOLERANCE_MM && goal[i]>POSITION_TOLERANCE_MM) done=false;
+    // A wheel that reaches its target early must keep rolling with the chassis.
+    // Continue checking every driven wheel for stalls until the shared stop.
+    if(fabsf(wheel[i].speed)>0) {
       if(along>0.05f || fabsf(commanded[i])<MIN_MOVING_MM_S) lastMotion[i]=now;
       if(now-lastMotion[i]>STALL_MS) { stallFault(i,count,delta,now); return; }
     }
-    float step=peak>0 ? ACCEL_MM_S2*TICK_MS/1000.0f*fabsf(wheel[i].speed)/peak : 0;
-    commanded[i]=Motion::approach(commanded[i],target,step);
   }
   if(done) {
     if(!driver.stop()) { fault(F("End-of-segment stop failed")); return; }
     for(uint8_t i=0;i<4;i++) commanded[i]=0;
     state=PAUSING; since=millis(); return;
   }
+  // Preserve the rigid-body velocity ratios until all wheel targets are reached,
+  // then stop together above. Individually braking a wheel distorts orbit/spin.
+  uint8_t demo=sequence?sequenceIndex:selectedDemo;
+  float acceleration=demo<=RIGHT?TRANSLATION_ACCEL_MM_S2:ACCEL_MM_S2;
+  for(uint8_t i=0;i<4;i++) {
+    float step=peak>0 ? acceleration*TICK_MS/1000.0f*fabsf(wheel[i].speed)/peak : 0;
+    commanded[i]=Motion::approach(commanded[i],wheel[i].speed,step);
+  }
   if(!driver.speeds(commanded)) fault(F("Motor command failed; disconnect power"));
 }
 void setup() {
+  pinMode(Config::MODE_BUTTON_PIN,INPUT_PULLUP);
+  buttonRawPressed=digitalRead(Config::MODE_BUTTON_PIN)==LOW;
+  buttonStablePressed=buttonRawPressed; // a button held during boot is not a press
+  buttonChangedAt=millis();
+
   Serial.begin(115200); driver.begin();
   for(uint8_t i=0;i<4;i++) wheel[i]={0,0};
-  Serial.println(F("OrboTruck Uno R3. Locked. Read guide, then CONFIRM. HELP for commands."));
+  Serial.println(F("OrboTruck Uno R3. Initializing. HELP for commands."));
   bool stopped=driver.stop();
   bool disabled=servo.begin(Config::SERVO_FREQUENCY_HZ);
   if(!stopped) fault(F("Boot stop failed; driver absent or bus error"));
   else if(!disabled) fault(F("Servo board absent/configuration failed"));
+  else beginConfiguration();
 }
 void loop() {
   pollSerial(); uint32_t now=millis();
-  if(jogActive && now-jogStart>=jogDuration) {
-    jogActive=false;
-    if(!neutralSteering()) { fault(F("Servo neutral failed; disconnect power")); return; }
-    state=READY;
-    Serial.println(F("Jog complete. Servo neutral sent; angle unknown."));
-  }
+  pollModeButton(now);
   if(state==CONFIGURING && now-since>=100) {
     if(!driver.configureStep(configStep++)) { fault(F("Driver configuration write failed")); return; }
     since=now;
-    if(configStep==5) { state=READY; Serial.println(F("Ready. START runs once; STOP disarms.")); }
+    if(configStep==5) { state=READY; Serial.println(F("Ready. Button cycles forward, crab left, orbit, center rotation. STOP stops.")); }
   }
   if(state==SETTLING && now-since>=Config::SETTLE_MS) {
     for(uint8_t i=0;i<4;i++) {
@@ -397,7 +367,7 @@ void loop() {
     segmentStart=lastTick=millis(); state=RUNNING;
     return; // next pass samples a fresh time after the I2C baseline reads
   }
-  if(state==RUNNING && !jogActive && now-lastTick>=Config::TICK_MS) {
+  if(state==RUNNING && now-lastTick>=Config::TICK_MS) {
     if(now-lastTick>250) { fault(F("Control loop late")); return; }
     lastTick=now; controlTick(now);
   }
@@ -406,9 +376,8 @@ void loop() {
     else { sequence=false; state=READY; Serial.println(F("Complete. Motors stopped.")); }
   }
   // Reissue stop while idle/faulted; never auto-resume following driver recovery.
-  if((state!=RUNNING || jogActive || (!sequence && selectedDemo==SERVO_SWEEP)) && now-lastHeartbeat>=250) {
+  if((state!=RUNNING || (!sequence && selectedDemo==SERVO_SWEEP)) && now-lastHeartbeat>=250) {
     lastHeartbeat=now;
     if(!driver.stop() && state!=FAULT) fault(F("Idle stop failed"));
-    if(state==FAULT && timedSteering) servo.off(); // retry after communication recovery
   }
 }

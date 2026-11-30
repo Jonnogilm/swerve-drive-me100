@@ -8,7 +8,7 @@ MockSerial Serial;
 MockWire Wire;
 #include "../OrboTruck/Firmware.cpp"
 extern "C" {
-volatile uint8_t testResults[80];
+volatile uint8_t testResults[128];
 volatile uint8_t testCount=0;
 volatile uint8_t testDone=0;
 }
@@ -18,13 +18,16 @@ void send(const char *s) { strcpy(input,s); command(); }
 void clearState() {
   Wire.fail=false; Wire.shortRead=false; Wire.timeout=false;
   state=LOCKED; sequence=false; attached=false; inputLength=0; overflow=false;
+  mockPinPressed[Config::MODE_BUTTON_PIN]=false;
+  buttonRawPressed=buttonStablePressed=false; buttonIndex=0;
+  buttonChangedAt=fakeTime;
   for(uint8_t i=0;i<4;i++) {
     wheel[i]={0,0}; commanded[i]=0; travelled[i]=goal[i]=0;
     Wire.counts[i]=0; Wire.motor[i]=0;
   }
 }
 void arm() {
-  send("CONFIRM");
+  if(state==LOCKED) setup();
   for(uint8_t i=0;i<6;i++) { fakeTime+=101; loop(); }
 }
 void simulationTick(bool move=true) {
@@ -35,6 +38,10 @@ void simulationTick(bool move=true) {
     int32_t n=(int32_t)remainder[i]; remainder[i]-=n; Wire.counts[i]+=(uint32_t)n;
   }
   fakeTime+=50; loop();
+}
+void buttonEdge(bool pressed) {
+  mockPinPressed[Config::MODE_BUTTON_PIN]=pressed;
+  loop(); fakeTime+=BUTTON_DEBOUNCE_MS; loop();
 }
 int main() {
   Motion::Wheel w;
@@ -47,11 +54,11 @@ int main() {
   check(Motion::countDelta(1,0xFFFFFFFFUL)==2 && Motion::countDelta(0xFFFFFFFFUL,1)==-2);
   check(near(Motion::approach(0,10,4),4) && near(Motion::approach(9,10,4),10));
   check(validConfiguration());
-  setup(); check(state==LOCKED && Wire.motor[0]==0 && !attached);
+  setup(); check(state==CONFIGURING && Wire.motor[0]==0 && !attached);
   check(Wire.servoRegisters[0xFD]==0x10 && Wire.servoRegisters[0xFE]==121);
   check(servo.pulse(3,1500) && Wire.servoRegisters[0x14]==0x33 && Wire.servoRegisters[0x15]==1);
   check(!servo.pulse(16,1500) && !servo.pulse(0,0));
-  Wire.servoFail=true; send("CONFIRM"); check(state==FAULT && Wire.motor[0]==0);
+  clearState(); Wire.servoFail=true; setup(); check(state==FAULT && Wire.motor[0]==0);
   Wire.servoFail=false; clearState();
   send("START"); check(state==LOCKED);
   arm(); check(state==READY && Wire.configs==31);
@@ -61,8 +68,61 @@ int main() {
   float omega=Config::DEMO_SPEED_MM_S/Config::ORBIT_RADIUS_MM;
   check(near(wheel[0].speed*cosf(wheel[0].angle*Motion::PI_F/180),-omega*Config::TRACK_MM/2));
   check(near(wheel[0].speed*sinf(wheel[0].angle*Motion::PI_F/180),omega*(Config::WHEELBASE_MM/2-Config::ORBIT_RADIUS_MM)));
-  float values[4]={200,-200,0,500}; driver.speeds(values);
-  check(Wire.lastSpeed[0]==0 && Wire.lastSpeed[1]==200 && Wire.lastSpeed[4]==255 && Wire.lastSpeed[5]==56);
+  // Independently check every wheel against rigid rotation about the target.
+  // Opposite signed speeds are valid only when the steering angles compensate.
+  bool orbitConsistent=true, spinConsistent=true;
+  for(uint8_t mode=0;mode<2;mode++) {
+    bool consistent=true;
+    float radius=mode?0:Config::ORBIT_RADIUS_MM;
+    float rate=mode?Config::SPIN_RAD_S:omega;
+    for(uint8_t pose=0;pose<3;pose++) {
+      for(uint8_t i=0;i<4;i++) wheel[i].angle=pose==0?-90:(pose==1?0:90);
+      if(!buildDemo(mode?SPIN:ORBIT)) consistent=false;
+      float targets[4];
+      for(uint8_t i=0;i<4;i++) targets[i]=wheel[i].speed;
+      if(!driver.speeds(targets)) consistent=false;
+      for(uint8_t i=0;i<4;i++) {
+        float x=(i<2?1:-1)*Config::WHEELBASE_MM/2;
+        float y=(i==0 || i==2?1:-1)*Config::TRACK_MM/2;
+        float radians=wheel[i].angle*Motion::PI_F/180;
+        float vx=wheel[i].speed*cosf(radians), vy=wheel[i].speed*sinf(radians);
+        // Tangent velocity about (radius,0); correct magnitude and CCW sense.
+        if(!near(vx,-rate*y) || !near(vy,rate*(x-radius))) consistent=false;
+        uint8_t ch=Config::CHANNEL[i];
+        if(Wire.motor[ch]!=(int16_t)lroundf(wheel[i].speed*Config::MOTOR_SIGN[i])) consistent=false;
+        // Integer driver rounding must preserve the same physical direction.
+        float actual=Wire.motor[ch]*Config::MOTOR_SIGN[i];
+        if(!near(actual*cosf(radians),vx,0.51f) ||
+           !near(actual*sinf(radians),vy,0.51f)) consistent=false;
+      }
+    }
+    if(mode) spinConsistent=consistent; else orbitConsistent=consistent;
+  }
+  check(orbitConsistent);
+  check(spinConsistent);
+  // Short, slow direction checks isolate the named physical motor connector.
+  const char *directionCommands[4]={"CHECKFL","CHECKFR","CHECKRL","CHECKRR"};
+  bool directionChecks=true;
+  for(uint8_t selected=0;selected<4;selected++) {
+    clearState(); arm(); send(directionCommands[selected]);
+    if(state!=SETTLING || selectedDemo!=DIRECTION_CHECK+selected) directionChecks=false;
+    float peak=0;
+    for(uint16_t n=0;n<150 && state!=READY && state!=FAULT;n++) {
+      simulationTick();
+      peak=fmaxf(peak,Wire.motor[Config::CHANNEL[selected]]*Config::MOTOR_SIGN[selected]);
+      for(uint8_t i=0;i<4;i++) {
+        if(!near(wheel[i].angle,0)) directionChecks=false;
+        if(i!=selected && Wire.motor[Config::CHANNEL[i]]!=0) directionChecks=false;
+      }
+    }
+    if(state!=READY || !near(peak,50) || travelled[selected]<98) directionChecks=false;
+  }
+  check(directionChecks);
+  float values[4]={200,-200,300,500}; driver.speeds(values);
+  check(Wire.lastSpeed[0]==0 && Wire.lastSpeed[1]==200 &&
+        Wire.lastSpeed[2]==0 && Wire.lastSpeed[3]==200 &&
+        Wire.lastSpeed[4]==254 && Wire.lastSpeed[5]==212 &&
+        Wire.lastSpeed[6]==1 && Wire.lastSpeed[7]==244);
   Wire.counts[0]=0xFFFF8001UL; uint32_t count=0;
   check(driver.encoder(0,count) && count==0xFFFF8001UL);
   Wire.beginTransmission(Config::DRIVER_ADDRESS); Wire.write(0x21);
@@ -86,14 +146,46 @@ int main() {
   for(uint16_t n=0;n<4000 && state!=READY && state!=FAULT;n++) simulationTick();
   check(state==READY && !sequence && sequenceIndex==7);
   check(Wire.motor[0]==0 && Wire.motor[1]==0 && Wire.motor[2]==0 && Wire.motor[3]==0);
+  // Encoder variation must not brake FL against RR before an orbit is complete.
+  clearState(); arm(); send("ORBIT");
+  fakeTime+=Config::SETTLE_MS; loop();
+  for(uint8_t n=0;n<60;n++) simulationTick();
+  travelled[0]=goal[0]; // FL reports completion before the other wheels
+  bool sharedMotion=true;
+  for(uint8_t n=0;n<10;n++) {
+    simulationTick();
+    for(uint8_t i=0;i<4;i++)
+      if(!near(commanded[i],wheel[i].speed)) sharedMotion=false;
+  }
+  check(state==RUNNING && sharedMotion && Wire.motor[0]<0 && Wire.motor[3]>0);
+  for(uint8_t i=0;i<4;i++) travelled[i]=goal[i];
+  simulationTick();
+  check(state==PAUSING && Wire.motor[0]==0 && Wire.motor[1]==0 &&
+        Wire.motor[2]==0 && Wire.motor[3]==0);
+  // An early-completing wheel still needs stall protection while commanded on.
+  clearState(); arm(); send("ORBIT");
+  fakeTime+=Config::SETTLE_MS; loop();
+  for(uint8_t n=0;n<60;n++) simulationTick();
+  travelled[0]=goal[0];
+  for(uint8_t n=0;n<60 && state!=FAULT;n++) {
+    for(uint8_t ch=1;ch<4;ch++) {
+      int32_t delta=lroundf(Wire.motor[ch]*0.05f*Config::COUNTS_PER_WHEEL_REV/
+                           (Motion::PI_F*Config::WHEEL_DIAMETER_MM));
+      Wire.counts[ch]+=(uint32_t)delta;
+    }
+    fakeTime+=50; loop(); // FL encoder stays frozen before each control tick
+  }
+  check(state==FAULT && Wire.motor[0]==0 && Wire.motor[1]==0 &&
+        Wire.motor[2]==0 && Wire.motor[3]==0);
+  clearState(); arm();
   send("FORWARD"); simulationTick(); send("STOP");
-  check(state==LOCKED && Wire.motor[0]==0);
+  check(state==READY && Wire.motor[0]==0);
   arm(); send("FORWARD");
   for(uint8_t n=0;n<100 && state!=FAULT;n++) simulationTick(false);
   check(state==FAULT); // stalled wheel
 #ifdef HOST_TEST
   check(Serial.output.find("driver=M1")!=std::string::npos &&
-        Serial.output.find("Command mm/s=150")!=std::string::npos &&
+        Serial.output.find("Command mm/s=500")!=std::string::npos &&
         Wire.motor[0]==0 && Wire.motor[1]==0 && Wire.motor[2]==0 && Wire.motor[3]==0);
 #endif
   send("CONFIRM"); check(state==FAULT); // fault stays latched
@@ -145,10 +237,10 @@ int main() {
   }
   check(isolated && linear && near(sweepPeak,250) && near(anglePeak,90));
   check(state==READY && near(wheel[sweepWheel].angle,-90) && Wire.motor[0]==0);
-  send("TESTM1"); send("STOP"); check(state==LOCKED && Wire.motor[0]==0);
+  send("TESTM1"); send("STOP"); check(state==READY && Wire.motor[0]==0);
   arm(); send("TESTM1");
   for(uint8_t n=0;n<60;n++) simulationTick();
-  send("STOP"); check(state==LOCKED && Wire.motor[0]==0);
+  send("STOP"); check(state==READY && Wire.motor[0]==0);
   arm(); send("TESTM1");
   for(uint8_t n=0;n<120 && state!=FAULT;n++) simulationTick(false);
   check(state==FAULT && Wire.motor[0]==0);
@@ -189,13 +281,13 @@ int main() {
   check(state==READY && near(wheel[0].angle,0)); // no automatic repeat
   Wire.shortRead=false;
   send("TESTSERVO"); send("STOP");
-  check(state==LOCKED && Wire.motor[0]==0);
+  check(state==READY && Wire.motor[0]==0);
   arm(); send("TESTSERVO");
   for(uint8_t n=0;n<40;n++) simulationTick(false);
   send("FORWARD"); check(state==RUNNING && selectedDemo==SERVO_SWEEP);
   send("STOP"); float heldAngle=wheel[0].angle;
   for(uint8_t n=0;n<40;n++) simulationTick(false);
-  check(state==LOCKED && near(wheel[0].angle,heldAngle) && Wire.motor[0]==0);
+  check(state==READY && near(wheel[0].angle,heldAngle) && Wire.motor[0]==0);
   arm(); send("TESTSERVO");
   for(uint8_t n=0;n<40;n++) simulationTick(false);
   Wire.servoFail=true; simulationTick(false);
@@ -207,6 +299,56 @@ int main() {
   for(uint8_t n=0;n<6;n++) simulationTick(false);
   check(state==FAULT);
   Wire.fail=false;
+  // A held boot button must be released before it can start a demo.
+  clearState(); mockPinPressed[Config::MODE_BUTTON_PIN]=true; setup();
+  check(mockPinModes[Config::MODE_BUTTON_PIN]==INPUT_PULLUP);
+  arm(); check(state==READY);
+  buttonEdge(false);
+  // Contact bounce shorter than the debounce interval does not start motion.
+  mockPinPressed[Config::MODE_BUTTON_PIN]=true; loop();
+  fakeTime+=BUTTON_DEBOUNCE_MS-1; loop(); check(state==READY);
+  mockPinPressed[Config::MODE_BUTTON_PIN]=false; loop();
+  fakeTime+=BUTTON_DEBOUNCE_MS; loop(); check(state==READY);
+  // Complete all four button movements, including the wrap back to forward.
+  const uint8_t expectedDemos[5]={FORWARD,LEFT,ORBIT,SPIN,FORWARD};
+  for(uint8_t press=0;press<5;press++) {
+    if(press) buttonEdge(false);
+    buttonEdge(true);
+    uint8_t next=(press+1)%4;
+    check(state==SETTLING && selectedDemo==expectedDemos[press] &&
+          !sequence && buttonIndex==next);
+    // Releasing and pressing during motion does not change the selection.
+    buttonEdge(false); buttonEdge(true);
+    check(state==SETTLING && selectedDemo==expectedDemos[press] && buttonIndex==next);
+    float movementPeak[4]={0,0,0,0};
+    for(uint16_t n=0;n<4000 && state!=READY && state!=FAULT;n++) {
+      simulationTick();
+      for(uint8_t i=0;i<4;i++) movementPeak[i]=fmaxf(movementPeak[i],fabsf(commanded[i]));
+    }
+    bool stopped=true;
+    for(uint8_t i=0;i<4;i++) {
+      if(Wire.motor[i]!=0) stopped=false;
+      if((expectedDemos[press]==FORWARD || expectedDemos[press]==LEFT) &&
+         !near(movementPeak[i],500)) stopped=false;
+    }
+    check(state==READY && stopped);
+    for(uint8_t n=0;n<20;n++) simulationTick();
+    check(state==READY && buttonIndex==next); // holding does not repeat
+  }
+  buttonEdge(false); buttonEdge(true);
+  check(state==SETTLING && selectedDemo==LEFT && buttonIndex==2);
+  send("STOP");
+  check(state==READY && buttonIndex==2 && Wire.motor[0]==0);
+  // A new press after STOP selects the next movement.
+  buttonEdge(false); buttonEdge(true);
+  check(state==SETTLING && selectedDemo==ORBIT && buttonIndex==3);
+  send("STOP");
+  // Locked/faulted presses must not advance or queue the selection.
+  state=LOCKED; buttonEdge(false); buttonEdge(true);
+  check(state==LOCKED && buttonIndex==3);
+  arm(); check(state==READY && buttonIndex==3);
+  state=FAULT; buttonEdge(false); buttonEdge(true);
+  check(state==FAULT && buttonIndex==3 && Wire.motor[0]==0);
   testDone=1;
 #ifdef HOST_TEST
   for(uint8_t i=0;i<testCount;i++) if(testResults[i]!=1) return i+1;

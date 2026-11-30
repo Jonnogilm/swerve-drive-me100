@@ -8,10 +8,12 @@ namespace Config {
 #endif
 const bool HARDWARE_CONFIRMED = ORBOTRUCK_HARDWARE_CONFIRMED;
 const uint8_t DRIVER_ADDRESS = 0x26;
-// All dimensions below are EXAMPLES, not measurements of your truck.
-const float WHEEL_DIAMETER_MM = 67.0f;
-const float WHEELBASE_MM = 200.0f; // steering pivot to steering pivot
-const float TRACK_MM = 180.0f;
+// Uno R3 pin labeled "2" in the DIGITAL row (not A2); button goes to GND.
+// Firmware enables INPUT_PULLUP, so no 5 V connection is needed.
+const uint8_t MODE_BUTTON_PIN = 2;
+const float WHEEL_DIAMETER_MM = 67.0f; // example; still needs measurement
+const float WHEELBASE_MM = 270.0f; // measured front-to-rear wheel spacing
+const float TRACK_MM = 190.0f; // measured left-to-right wheel spacing
 const uint16_t GEAR_RATIO = 30;
 const uint16_t ENCODER_LINES = 11;
 // Expected quadrature x4: measure counts for one OUTPUT shaft revolution.
@@ -23,9 +25,9 @@ const uint8_t SERVO_ADDRESS = 0x40; // Inland KS0065/PCA9685, address jumpers op
 const uint8_t SERVO_CHANNEL[4] = {0,1,2,3}; // board outputs FL,FR,RL,RR
 const uint16_t SERVO_FREQUENCY_HZ = 50;
 const uint32_t SERVO_OSCILLATOR_HZ = 25000000UL; // nominal; calibrate if needed
-const uint8_t CHANNEL[4] = {0,2,1,3}; // zero based: M1,M3,M2,M4
-const int8_t MOTOR_SIGN[4] = {1,1,1,1}; // must be calibrated
-const int8_t ENCODER_SIGN[4] = {1,1,1,1}; // independently calibrated
+const uint8_t CHANNEL[4] = {0,1,2,3}; // zero based: FL=M1, FR=M2, RL=M3, RR=M4
+const int8_t MOTOR_SIGN[4] = {1,-1,-1,1}; // FL/M1, FR/M2, RL/M3, RR/M4; rear directions flipped
+const int8_t ENCODER_SIGN[4] = {1,-1,-1,1}; // normalize encoder progress to logical wheel direction
 const int8_t SERVO_SIGN[4] = {1,1,1,1};
 const uint16_t SERVO_CENTER_US[4] = {1500,1500,1500,1500};
 const uint16_t SERVO_MIN_US[4] = {1000,1000,1000,1000};
@@ -41,13 +43,10 @@ const float TEST_SPEED_MM_S = 500; // individual drive tests; capped by maximum 
 const float TEST_DISTANCE_MM = 2500; // full ramp to 500 mm/s, then a short cruise
 const uint32_t M1_SWEEP_HALF_MS = 10000UL; // TESTM1: 10 s out, 10 s back; peak 50% of max speed
 const uint32_t SERVO_SWEEP_MS = 10000UL; // TESTSERVO: 10 s from 0 to 180, 5 s back to center
-// Continuous-servo bench jogs only. Tune neutral until each servo stops creeping.
-const uint16_t CONTINUOUS_NEUTRAL_US[4] = {1500,1500,1500,1500};
-const uint16_t CONTINUOUS_JOG_US = 100; // offset from neutral; sign follows SERVO_SIGN
-const uint16_t CONTINUOUS_MAX_JOG_MS = 2000;
 const float ACCEL_MM_S2 = 80;
-const float STRAIGHT_MM = 200;
-const float SIDEWAYS_MM = 150;
+const float TRANSLATION_ACCEL_MM_S2 = 300; // reaches 500 mm/s within the 600 mm crabwalk
+const float STRAIGHT_MM = 1200;
+const float SIDEWAYS_MM = 600;
 const float DIAGONAL_MM = 150;
 const float ORBIT_RADIUS_MM = 400; // point initially straight ahead of truck
 const float SPIN_RAD_S = 0.25f;
